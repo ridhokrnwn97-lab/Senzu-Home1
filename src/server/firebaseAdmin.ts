@@ -5,12 +5,21 @@ import { getMessaging, type Messaging } from 'firebase-admin/messaging';
 import path from 'path';
 import fs from 'fs';
 
+// Local trial (Firebase emulators): no service account and no production project.
+// firebase-admin honours FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST by itself.
+const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || '';
+const authEmulatorEnabled = Boolean(process.env.FIREBASE_AUTH_EMULATOR_HOST);
+
 // Load service account key from filesystem or environment if available
 const serviceAccountPath = path.join(process.cwd(), 'src/server/serviceAccountKey.json');
 let serviceAccount: any = null;
 
 try {
-  if (fs.existsSync(serviceAccountPath)) {
+  if (emulatorHost) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT || fs.existsSync(serviceAccountPath)) {
+      console.warn('[FirebaseAdmin] Trial mode: ignoring service account credentials, using the local emulator only.');
+    }
+  } else if (fs.existsSync(serviceAccountPath)) {
     const raw = fs.readFileSync(serviceAccountPath, 'utf-8').trim();
     if (raw) {
       serviceAccount = JSON.parse(raw);
@@ -40,11 +49,13 @@ try {
 
 // Default project configuration fallback matching Senzu Home
 let projectId =
+  (emulatorHost ? process.env.GCLOUD_PROJECT || 'demo-senzu-trial' : '') ||
   serviceAccount?.project_id ||
   serviceAccount?.projectId ||
   configProjectId ||
   'gen-lang-client-0466978413';
 let firestoreDatabaseId =
+  (emulatorHost ? process.env.FIRESTORE_DATABASE_ID || '(default)' : '') ||
   serviceAccount?.firestoreDatabaseId ||
   configDatabaseId ||
   'ai-studio-senzuhome-cf81d161-42d7-42e4-96ab-3268a47c01d5';
@@ -96,7 +107,7 @@ async function verifyIdTokenWithFallback(idToken: string, checkRevoked?: boolean
   try {
     return await rawAdminAuth.verifyIdToken(cleanToken, checkRevoked);
   } catch (adminErr) {
-    if (apiKeyFromConfig) {
+    if (apiKeyFromConfig && !authEmulatorEnabled) {
       const resp = await fetch(
         `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKeyFromConfig}`,
         {

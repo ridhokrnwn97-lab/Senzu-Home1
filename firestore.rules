@@ -275,6 +275,22 @@ service cloud.firestore {
         ]);
     }
 
+    // Minimum-lead-time gate for direct client booking writes.
+    // Firestore Rules cannot parse "YYYY-MM-DD"/"HH:MM" strings, so the server
+    // issues a short-lived authorization bound to the exact slot and expiring at
+    // (slot - 60 min). A client can therefore only create a booking for a slot
+    // the server approved while it was still >= 60 minutes away.
+    function hasValidScheduleAuthorization(data) {
+      let authId = data.get('scheduleAuthId', '');
+      let ok = authId is string
+        && authId.matches('^bsa_[A-Za-z0-9_-]{8,120}$')
+        && exists(/databases/$(database)/documents/booking_schedule_authorizations/$(authId));
+      return ok
+        && get(/databases/$(database)/documents/booking_schedule_authorizations/$(authId)).data.get('scheduleDate', '') == data.get('scheduleDate', '')
+        && get(/databases/$(database)/documents/booking_schedule_authorizations/$(authId)).data.get('scheduleTime', '') == data.get('scheduleTime', '')
+        && request.time <= get(/databases/$(database)/documents/booking_schedule_authorizations/$(authId)).data.expiresAt;
+    }
+
     // =============================================================
     // 1. MASTER CATALOG & PUBLIC OPERATIONAL CONFIGURATION
     // Read: Public (customers need to view services, branches, pricing)
@@ -644,6 +660,7 @@ service cloud.firestore {
         && request.resource.data.get('paymentDeadline', null) == null
         && (isOperationalStaff() || (
         hasNoClientVoucherBookingIntent(request.resource.data) &&
+        hasValidScheduleAuthorization(request.resource.data) &&
         request.resource.data.status in ['Menunggu Pembayaran', 'awaiting_payment', 'Draft', 'Pending'] &&
         (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['UNPAID', 'PENDING', 'pending', 'unpaid'] || request.resource.data.paymentStatus == null) &&
         (!('therapistId' in request.resource.data) || request.resource.data.therapistId == null) &&
@@ -714,6 +731,11 @@ service cloud.firestore {
       allow update: if liveGatewayClientUpdateAllowed() && bookingUpdateRoleAllowed();
 
       allow delete: if false; // Prompt 18D: Bookings No-Hard-Delete policy
+    }
+
+    // Booking lead-time authorizations are issued and read only by trusted backend code.
+    match /booking_schedule_authorizations/{authId} {
+      allow read, write: if false;
     }
 
     // =============================================================

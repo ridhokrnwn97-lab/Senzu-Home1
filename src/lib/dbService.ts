@@ -29,6 +29,7 @@ import {
   ServiceRadiusTier,
 } from '../types';
 import { formatDateTimeWIB, generateBookingCode, cleanFirestoreData } from './utils';
+import { getScheduleLeadTimeError } from './bookingLeadTime';
 import {
   createPaymentRecord,
   getPaymentRecordByBookingId,
@@ -1641,6 +1642,37 @@ export async function createBooking(
   }
 
   // No-voucher booking branch
+  // Direct Firestore writes bypass the server, so enforce the lead time here too.
+  const scheduleLeadTimeError = getScheduleLeadTimeError(data.scheduleDate, data.scheduleTime);
+  if (scheduleLeadTimeError) {
+    throw Object.assign(new Error(scheduleLeadTimeError), { code: 'BOOKING_LEAD_TIME' });
+  }
+
+  // The direct Firestore write is gated by a server-issued slot authorization so
+  // the 60-minute lead time cannot be bypassed with the SDK directly. Rules cannot
+  // parse the date/time strings; they only verify this short-lived token.
+  let scheduleAuthId = '';
+  try {
+    const authRes = await fetch('/api/bookings/authorize-schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scheduleDate: data.scheduleDate, scheduleTime: data.scheduleTime }),
+    });
+    const authJson: any = await authRes.json().catch(() => null);
+    if (!authRes.ok || !authJson || typeof authJson.authorizationId !== 'string' || !authJson.authorizationId) {
+      throw Object.assign(new Error(authJson?.error || 'Gagal memverifikasi jadwal layanan.'), {
+        code: authJson?.code || 'SCHEDULE_AUTH_FAILED',
+        status: authRes.status,
+      });
+    }
+    scheduleAuthId = authJson.authorizationId;
+  } catch (err: any) {
+    if (err && typeof err.code === 'string') throw err;
+    throw Object.assign(new Error('Gagal menghubungi server untuk verifikasi jadwal. Silakan coba kembali.'), {
+      code: 'NETWORK_ERROR',
+    });
+  }
+
   const bookingCode = generateBookingCode();
   const docId = `bk_${bookingCode}`;
   // Display timestamp only. Payment authority uses Firestore document createTime.
@@ -1691,6 +1723,8 @@ export async function createBooking(
     createdAt: now,
     updatedAt: now,
   };
+
+  (newBooking as any).scheduleAuthId = scheduleAuthId;
 
   delete (newBooking as any).checkoutAttemptId;
   delete (newBooking as any).customerVoucherId;

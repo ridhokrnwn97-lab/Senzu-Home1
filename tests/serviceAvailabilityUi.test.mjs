@@ -11,6 +11,7 @@ import { build, transformSync } from 'esbuild';
 import express from 'express';
 import { getCustomerServices } from '../src/lib/customerServices.ts';
 import { calculateHomeServiceFee, SENZU_BASE_LOCATION } from '../src/lib/distanceFeeService.ts';
+import { getScheduleLeadTimeError } from '../src/lib/bookingLeadTime.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const source = await fs.readFile(path.join(root, 'src/lib/dbService.ts'), 'utf8');
@@ -62,7 +63,7 @@ test('actual manual booking function rechecks the service in its write transacti
     let service=mode==='missing'?undefined:{isActive:mode!=='inactive',serviceType:mode==='outlet'?'OUTLET':'HOME_SERVICE'};
     const writes=[],effects=[];
     const factory=new Function('auth','db','calculateDistanceKm','calculateHomeServiceFee','SENZU_BASE_LOCATION','generateBookingCode',
-      'runTransaction','doc','cleanFirestoreData','addBookingStatusHistory','upsertCustomerCRM','createPaymentRecord','emitEvent',
+      'runTransaction','doc','cleanFirestoreData','addBookingStatusHistory','upsertCustomerCRM','createPaymentRecord','emitEvent','getScheduleLeadTimeError','fetch',
       compile(`${functions.get('createBooking')}\nreturn createBooking;`));
     const create=factory({currentUser:null},{},()=>0,calculateHomeServiceFee,SENZU_BASE_LOCATION,()=>`SH-FIXTURE-${mode}`,
       async(_,fn)=>{
@@ -73,8 +74,10 @@ test('actual manual booking function rechecks the service in its write transacti
         const value=await fn(transaction);writes.push(...pending);return value;
       },(_,collection,id)=>({collection,id}),value=>value,
       async()=>{effects.push('history');},async()=>{effects.push('crm');},async()=>{effects.push('payment');return {};},
-      async()=>{effects.push('notification');});
+      async()=>{effects.push('notification');},getScheduleLeadTimeError,
+      async()=>({ok:true,json:async()=>({success:true,authorizationId:'bsa_fixture12345678'})}));
     const input={serviceId:'s60',serviceName:'Fixture',servicePrice:225000,serviceDuration:60,paymentMethod:'Transfer BNI',
+      scheduleDate:'2099-01-01',scheduleTime:'10:00',
       latitude:SENZU_BASE_LOCATION.lat,longitude:SENZU_BASE_LOCATION.lng,distanceKm:12,customerName:'Fixture'};
     if(mode==='active'){
       const booking=await create(input);assert.equal(writes.length,1);assert.equal(writes[0].ref.collection,'bookings');
