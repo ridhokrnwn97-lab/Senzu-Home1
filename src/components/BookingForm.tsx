@@ -36,6 +36,7 @@ import { formatRupiah } from '../lib/utils';
 import { createBooking, calculateHomeServiceFee } from '../lib/dbService';
 import { getCustomerServices } from '../lib/customerServices';
 import { formatDistanceDisplay, SENZU_BASE_LOCATION } from '../lib/distanceFeeService';
+import { BOOKING_LEAD_TIME_MINUTES, isScheduleLeadTimeOk } from '../lib/bookingLeadTime';
 import { AddressAutocompleteMap } from './AddressAutocompleteMap';
 import { CustomerPaymentPage } from './CustomerPaymentPage';
 import { calculateBookingPrice } from '../lib/pricingService';
@@ -534,6 +535,18 @@ export const BookingForm: React.FC<BookingFormProps> = ({
   const TIME_SLOTS = [
     '09:00', '10:30', '12:00', '13:30', '15:00', '16:30', '18:00', '19:30', '21:00'
   ];
+  const getWibToday = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+  const availableTimeSlots = React.useMemo(() => {
+    if (scheduleDate !== getWibToday()) return TIME_SLOTS;
+    return TIME_SLOTS.filter((slot) => isScheduleLeadTimeOk(scheduleDate, slot));
+  }, [scheduleDate]);
+
+  React.useEffect(() => {
+    if (!scheduleDate || !scheduleTime) return;
+    if (isScheduleLeadTimeOk(scheduleDate, scheduleTime)) return;
+    const next = TIME_SLOTS.find((slot) => isScheduleLeadTimeOk(scheduleDate, slot));
+    if (next) setScheduleTime(next);
+  }, [scheduleDate, scheduleTime]);
 
   // Visual step progress calculations
   const isStep1Done = Boolean(selectedService);
@@ -570,6 +583,10 @@ export const BookingForm: React.FC<BookingFormProps> = ({
     }
     if (!effectiveCustomerGender) {
       setErrorMsg('Harap pilih gender Anda agar terapis dapat ditugaskan sesuai.');
+      return;
+    }
+    if (!isScheduleLeadTimeOk(scheduleDate, scheduleTime)) {
+      setErrorMsg(`Pemesanan minimal ${BOOKING_LEAD_TIME_MINUTES} menit sebelum jadwal layanan. Silakan pilih jadwal lain.`);
       return;
     }
 
@@ -1003,11 +1020,14 @@ export const BookingForm: React.FC<BookingFormProps> = ({
                     onChange={(e) => setScheduleTime(e.target.value)}
                     className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#8B5A36] bg-white font-medium"
                   >
-                    {TIME_SLOTS.map((slot) => (
-                      <option key={slot} value={slot}>
-                        {slot} WIB
-                      </option>
-                    ))}
+                    {(availableTimeSlots.length > 0 ? availableTimeSlots : TIME_SLOTS).map((slot) => {
+                      const disabled = !isScheduleLeadTimeOk(scheduleDate, slot);
+                      return (
+                        <option key={slot} value={slot} disabled={disabled}>
+                          {slot} WIB{disabled ? ' (min. 1 jam lagi)' : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>
@@ -1018,21 +1038,30 @@ export const BookingForm: React.FC<BookingFormProps> = ({
                   Pilihan Slot Waktu Cepat:
                 </span>
                 <div className="flex flex-wrap gap-2">
-                  {TIME_SLOTS.map((slot) => (
-                    <button
-                      key={slot}
-                      type="button"
-                      onClick={() => setScheduleTime(slot)}
-                      className={`px-3 py-2 min-h-[44px] text-xs rounded-xl font-medium border transition cursor-pointer active:scale-95 ${
-                        scheduleTime === slot
-                          ? 'bg-[#8B5A36] text-white border-[#8B5A36] font-bold shadow-sm'
-                          : 'bg-[#FAF9F6] hover:bg-slate-100 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      {slot}
-                    </button>
-                  ))}
+                  {(availableTimeSlots.length > 0 ? availableTimeSlots : TIME_SLOTS).map((slot) => {
+                    const disabled = !isScheduleLeadTimeOk(scheduleDate, slot);
+                    return (
+                      <button
+                        key={slot}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => { if (!disabled) setScheduleTime(slot); }}
+                        className={`px-3 py-2 min-h-[44px] text-xs rounded-xl font-medium border transition ${
+                          disabled
+                            ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                            : scheduleTime === slot
+                              ? 'bg-[#8B5A36] text-white border-[#8B5A36] font-bold shadow-sm cursor-pointer active:scale-95'
+                              : 'bg-[#FAF9F6] hover:bg-slate-100 text-slate-700 border-slate-200 cursor-pointer active:scale-95'
+                        }`}
+                      >
+                        {slot}
+                      </button>
+                    );
+                  })}
                 </div>
+                {scheduleDate === getWibToday() && availableTimeSlots.length === 0 && (
+                  <p className="mt-2 text-[11px] text-amber-700">Slot hari ini sudah melewati batas minimal {BOOKING_LEAD_TIME_MINUTES} menit. Pilih tanggal lain.</p>
+                )}
               </div>
 
               {/* Preferensi Gender Terapis dihapus: terapis ditugaskan supervisor sesuai gender pelanggan */}
