@@ -1,3 +1,6 @@
+// Must stay first: loads .env and validates SENZU_TRIAL before firebase-admin initializes.
+import { TRIAL_MODE } from './src/server/loadEnv.ts';
+import { TRIAL_FIREBASE_CONFIG, TRIAL_AUTH_URL, TRIAL_FIRESTORE_HOST, TRIAL_FIRESTORE_PORT } from './src/lib/firebaseTrial.ts';
 import { registerPaymentAcceptance, assertPaymentLink, assertManualPayment } from './src/server/paymentAcceptance.ts';
 import { registerXenditSandbox } from './src/server/xenditSandbox.ts';
 import { registerXenditLive } from './src/server/xenditLive.ts';
@@ -29,6 +32,7 @@ import dotenv from 'dotenv';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import {
   getFirestore as clientGetFirestore,
+  connectFirestoreEmulator as clientConnectFirestoreEmulator,
   setLogLevel,
   collection as clientCollection,
   getDocs as clientGetDocs,
@@ -45,13 +49,12 @@ import {
 } from 'firebase/firestore';
 import {
   getAuth,
+  connectAuthEmulator,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   updatePassword,
   signOut
 } from 'firebase/auth';
-
-dotenv.config();
 
 // Dedicated Server-Side Firebase Admin SDK (Authoritative IAM-based credentials)
 import {
@@ -424,10 +427,12 @@ async function startServer() {
     next();
   });
 
-  // Initialize Firebase server connection safely
+  // Initialize Firebase server connection safely. Trial mode never reads the production config.
   const firebaseConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
   let firebaseConfig: any = {};
-  if (fs.existsSync(firebaseConfigPath)) {
+  if (TRIAL_MODE) {
+    firebaseConfig = TRIAL_FIREBASE_CONFIG;
+  } else if (fs.existsSync(firebaseConfigPath)) {
     try {
       firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8'));
     } catch (e) {
@@ -493,8 +498,16 @@ async function startServer() {
       db = firebaseConfig.firestoreDatabaseId
         ? clientGetFirestore(serverApp, firebaseConfig.firestoreDatabaseId)
         : clientGetFirestore(serverApp);
+      if (TRIAL_MODE) clientConnectFirestoreEmulator(db, TRIAL_FIRESTORE_HOST, TRIAL_FIRESTORE_PORT);
     }
     auth = getAuth(serverApp);
+    if (TRIAL_MODE) {
+      try {
+        connectAuthEmulator(auth, TRIAL_AUTH_URL, { disableWarnings: true });
+      } catch (e) {
+        console.warn('[trial] Auth emulator already connected:', e);
+      }
+    }
 
     // Suppress internal gRPC stream cancelation notices
     try {

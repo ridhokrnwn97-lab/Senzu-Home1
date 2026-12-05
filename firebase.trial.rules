@@ -1,0 +1,12 @@
+rules_version = '2';
+// LOCAL TRIAL ONLY. Referenced exclusively by firebase.trial.json.
+// The repo's firestore.rules does not compile on the emulator (uses `if` statements
+// inside rule functions), so the trial emulator uses this open local-only rule set.
+// Never deploy this file.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if true;
+    }
+  }
+}
