@@ -1,9 +1,14 @@
+// Must stay first: loads .env and validates SENZU_TRIAL before firebase-admin initializes.
+import { TRIAL_MODE } from './src/server/loadEnv.ts';
+import { TRIAL_FIREBASE_CONFIG, TRIAL_AUTH_URL, TRIAL_FIRESTORE_HOST, TRIAL_FIRESTORE_PORT } from './src/lib/firebaseTrial.ts';
 import { registerPaymentAcceptance, assertPaymentLink, assertManualPayment } from './src/server/paymentAcceptance.ts';
 import { registerXenditSandbox } from './src/server/xenditSandbox.ts';
 import { registerXenditLive } from './src/server/xenditLive.ts';
 import { registerAccurateConnection } from './src/server/accurateConnection.ts';
 import { registerAccurateSync } from './src/server/accurateSync.ts';
 import { liveQuoteSeal, validateLiveSchedule } from './src/server/xenditLiveQuote.ts';
+import { getScheduleLeadTimeError, parseWibScheduleMs, BOOKING_LEAD_TIME_MINUTES } from './src/lib/bookingLeadTime.ts';
+import { Timestamp } from 'firebase-admin/firestore';
 import { resolveHistoricalServicePrice } from './src/server/bookingPriceSnapshot.ts';
 import { resolveCatalogServiceDuration, resolveHistoricalServiceDuration } from './src/server/bookingDurationSnapshot.ts';
 import { registerCatalogApi } from './src/server/catalogApi.ts';
@@ -27,6 +32,7 @@ import dotenv from 'dotenv';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import {
   getFirestore as clientGetFirestore,
+  connectFirestoreEmulator as clientConnectFirestoreEmulator,
   setLogLevel,
   collection as clientCollection,
   getDocs as clientGetDocs,
@@ -43,13 +49,12 @@ import {
 } from 'firebase/firestore';
 import {
   getAuth,
+  connectAuthEmulator,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   updatePassword,
   signOut
 } from 'firebase/auth';
-
-dotenv.config();
 
 // Dedicated Server-Side Firebase Admin SDK (Authoritative IAM-based credentials)
 import {
@@ -422,10 +427,12 @@ async function startServer() {
     next();
   });
 
-  // Initialize Firebase server connection safely
+  // Initialize Firebase server connection safely. Trial mode never reads the production config.
   const firebaseConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
   let firebaseConfig: any = {};
-  if (fs.existsSync(firebaseConfigPath)) {
+  if (TRIAL_MODE) {
+    firebaseConfig = TRIAL_FIREBASE_CONFIG;
+  } else if (fs.existsSync(firebaseConfigPath)) {
     try {
       firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8'));
     } catch (e) {
@@ -491,8 +498,16 @@ async function startServer() {
       db = firebaseConfig.firestoreDatabaseId
         ? clientGetFirestore(serverApp, firebaseConfig.firestoreDatabaseId)
         : clientGetFirestore(serverApp);
+      if (TRIAL_MODE) clientConnectFirestoreEmulator(db, TRIAL_FIRESTORE_HOST, TRIAL_FIRESTORE_PORT);
     }
     auth = getAuth(serverApp);
+    if (TRIAL_MODE) {
+      try {
+        connectAuthEmulator(auth, TRIAL_AUTH_URL, { disableWarnings: true });
+      } catch (e) {
+        console.warn('[trial] Auth emulator already connected:', e);
+      }
+    }
 
     // Suppress internal gRPC stream cancelation notices
     try {
@@ -8318,6 +8333,88 @@ async function startServer() {
     }
   });
 
+  // POST /api/bookings/authorize-schedule - Issues a short-lived, single-slot
+  // authorization so direct client booking writes can enforce the 60-minute lead
+  // time inside Firestore Rules (which cannot parse date/time strings).
+  const scheduleAuthorizationRateLimit = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/bookings/authorize-schedule', async (req, res) => {
+    try {
+      if (!adminDb) {
+        return res.status(503).json({ success: false, code: 'DATABASE_UNAVAILABLE', error: 'Layanan jadwal belum tersedia.' });
+      }
+
+      const clientIp = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+      const nowMs = Date.now();
+      if (scheduleAuthorizationRateLimit.size > 5000) {
+        for (const [ip, entry] of scheduleAuthorizationRateLimit) {
+          if (entry.resetAt <= nowMs) scheduleAuthorizationRateLimit.delete(ip);
+        }
+      }
+      const limitEntry = scheduleAuthorizationRateLimit.get(clientIp);
+      if (limitEntry && limitEntry.resetAt > nowMs) {
+        if (limitEntry.count >= 30) {
+          return res.status(429).json({ success: false, code: 'RATE_LIMITED', error: 'Terlalu banyak permintaan jadwal. Coba lagi nanti.' });
+        }
+        limitEntry.count += 1;
+      } else {
+        scheduleAuthorizationRateLimit.set(clientIp, { count: 1, resetAt: nowMs + 60000 });
+      }
+
+      const scheduleDate = typeof req.body?.scheduleDate === 'string' ? req.body.scheduleDate.trim() : '';
+      const scheduleTime = typeof req.body?.scheduleTime === 'string' ? req.body.scheduleTime.trim() : '';
+      if (!scheduleDate || scheduleDate.length > 32 || !scheduleTime || scheduleTime.length > 32) {
+        return res.status(400).json({ success: false, code: 'INVALID_SCHEDULE', error: 'Jadwal layanan tidak valid.' });
+      }
+
+      const leadError = getScheduleLeadTimeError(scheduleDate, scheduleTime);
+      if (leadError) {
+        return res.status(400).json({ success: false, code: 'BOOKING_LEAD_TIME', error: leadError });
+      }
+
+      const scheduleMs = parseWibScheduleMs(scheduleDate, scheduleTime);
+      if (scheduleMs === null) {
+        return res.status(400).json({ success: false, code: 'INVALID_SCHEDULE', error: 'Jadwal layanan tidak valid.' });
+      }
+
+      // Expire at the earliest of a short freshness window and the moment the
+      // slot drops below the lead time, so the 60-minute rule holds at write time.
+      const expiresAtMs = Math.min(nowMs + 180000, scheduleMs - BOOKING_LEAD_TIME_MINUTES * 60000);
+      // Deterministic per-slot id: repeated authorizations for the same slot
+      // overwrite one doc instead of accumulating, keeping storage bounded.
+      const authorizationId = `bsa_${createHash('sha256').update(`${scheduleDate}|${scheduleTime}`).digest('hex')}`;
+
+      await adminDb.collection('booking_schedule_authorizations').doc(authorizationId).set({
+        scheduleDate,
+        scheduleTime,
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
+        createdAt: Timestamp.fromMillis(nowMs),
+      });
+
+      return res.json({ success: true, authorizationId, expiresAt: new Date(expiresAtMs).toISOString() });
+    } catch (e: any) {
+      return res.status(503).json({ success: false, code: 'SCHEDULE_AUTH_FAILED', error: 'Gagal menyiapkan otorisasi jadwal. Silakan coba kembali.' });
+    }
+  });
+
+  // Periodically delete expired schedule authorizations (collection is denied to
+  // clients and each doc is dead within ~3 minutes). TTL alternative:
+  // gcloud firestore fields ttls update expiresAt --collection-group=booking_schedule_authorizations
+  const pruneExpiredScheduleAuthorizations = () => {
+    if (!adminDb) return;
+    adminDb.collection('booking_schedule_authorizations')
+      .where('expiresAt', '<', Timestamp.now())
+      .limit(400)
+      .get()
+      .then(snaps => {
+        if (snaps.empty) return;
+        const batch = adminDb!.batch();
+        snaps.forEach(d => batch.delete(d.ref));
+        return batch.commit();
+      })
+      .catch(() => {});
+  };
+  setInterval(pruneExpiredScheduleAuthorizations, 3600000).unref?.();
+
   // POST /api/vouchers/checkout - Server Authoritative Atomic Voucher-Bearing Booking + Redemption Writer (Stage 5B)
   app.post('/api/vouchers/checkout', async (req, res) => {
     const isValidDocId = (val: unknown, maxBytes = 256): val is string => {
@@ -8717,6 +8814,14 @@ async function startServer() {
           success: false,
           code: 'INVALID_SCHEDULE',
           error: 'Jadwal layanan tidak valid.',
+        });
+      }
+      const scheduleLeadTimeError = getScheduleLeadTimeError(scheduleDate, scheduleTime);
+      if (scheduleLeadTimeError) {
+        return res.status(400).json({
+          success: false,
+          code: 'BOOKING_LEAD_TIME',
+          error: scheduleLeadTimeError,
         });
       }
 
@@ -16610,7 +16715,11 @@ async function startServer() {
       const newTime = cleanText(req.body?.newTime, 20);
       const reason = cleanText(req.body?.reason || req.body?.notes, 500);
       if (!isValidSchedulePair(newDate, newTime)) {
-        return res.status(400).json({ success: false, code: 'INVALID_SCHEDULE', message: 'Tanggal/jam usulan tidak valid (gunakan tanggal kalender valid dan jam 00:00–23:59).', requestId });
+        return res.status(400).json({ success: false, code: 'INVALID_SCHEDULE', message: 'Tanggal/jam usulan tidak valid (gunakan tanggal kalender valid dan jam 00:00-23:59).', requestId });
+      }
+      const proposedLeadTimeError = getScheduleLeadTimeError(newDate, newTime);
+      if (proposedLeadTimeError) {
+        return res.status(400).json({ success: false, code: 'BOOKING_LEAD_TIME', message: proposedLeadTimeError, requestId });
       }
 
       const now = isoNow();
@@ -16823,6 +16932,10 @@ async function startServer() {
         if (action === 'approve') {
           if (!isValidSchedulePair(proposedDate, proposedTime)) {
             throw Object.assign(new Error('Data jadwal usulan tidak valid (tanggal/jam kalender tidak sah).'), { statusCode: 409, code: 'INVALID_PROPOSED_SCHEDULE' });
+          }
+          const approvedLeadTimeError = getScheduleLeadTimeError(proposedDate, proposedTime);
+          if (approvedLeadTimeError) {
+            throw Object.assign(new Error(approvedLeadTimeError), { statusCode: 409, code: 'BOOKING_LEAD_TIME' });
           }
           if (!isValidSchedulePair(oldScheduleDate, oldScheduleTime)) {
             throw Object.assign(new Error('Data jadwal awal pada permintaan tidak valid.'), { statusCode: 409, code: 'INVALID_OLD_SCHEDULE' });
